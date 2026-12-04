@@ -1,10 +1,10 @@
 import json
 import os
-import time
 from flask import Flask, request, jsonify
 import openai
 from openai import OpenAI
 import custom_functions
+from assistant_instructions import assistant_instructions
 from waitress import serve
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
@@ -14,23 +14,21 @@ AIRTABLE_API_KEY = os.getenv("AIRTABLE_API_KEY")
 app = Flask(__name__)
 
 # Initialize OpenAI client
-client = OpenAI(
-    api_key=OPENAI_API_KEY,
-    default_headers={"OpenAI-Beta": "assistants=v2"}
-)
+client = OpenAI(api_key=OPENAI_API_KEY)
 
-# Create or load assistant
-assistant_id = custom_functions.create_assistant(
-    client)  # this function comes from "functions.py"
+# Create or load the knowledge base vector store
+vector_store_id = custom_functions.get_vector_store_id(
+    client)  # this function comes from "custom_functions.py"
+tools = custom_functions.get_tools(vector_store_id)
 
 
-# Start conversation thread
+# Start conversation (stored server-side by the Conversations API)
 @app.route('/start', methods=['GET'])
 def start_conversation():
   print("Starting a new conversation...")
-  thread = client.beta.threads.create()
-  print(f"New thread created with ID: {thread.id}")
-  return jsonify({"thread_id": thread.id})
+  conversation = client.conversations.create()
+  print(f"New conversation created with ID: {conversation.id}")
+  return jsonify({"thread_id": conversation.id})
 
 
 # Generate response
@@ -46,47 +44,43 @@ def chat():
 
   print(f"Received message: {user_input} for thread ID: {thread_id}")
 
-  # Add the user's message to the thread
-  client.beta.threads.messages.create(thread_id=thread_id,
-                                   role="user",
-                                   content=user_input)
+  # Send the user's message; the conversation keeps the chat history
+  response = client.responses.create(model=custom_functions.MODEL,
+                                     instructions=assistant_instructions,
+                                     input=user_input,
+                                     conversation=thread_id,
+                                     tools=tools)
 
-  # Run the Assistant
-  run = client.beta.threads.runs.create(thread_id=thread_id,
-                                     assistant_id=assistant_id)
-
-  # Check if the Run requires action (function call)
+  # Handle function calls (lead capture) until the model returns a final answer
   while True:
-    run_status = client.beta.threads.runs.retrieve(thread_id=thread_id,
-                                                run_id=run.id)
-    if run_status.status == 'completed':
+    tool_outputs = []
+    for item in response.output:
+      if item.type == "function_call" and item.name == "create_lead":
+        arguments = json.loads(item.arguments)
+        output = custom_functions.create_lead(
+            name=arguments.get('name', ''),
+            company_name=arguments.get('company_name', ''),
+            phone=arguments.get('phone', ''),
+            email=arguments.get('email', ''))
+        tool_outputs.append({
+            "type": "function_call_output",
+            "call_id": item.call_id,
+            "output": json.dumps(output)
+        })
+
+    if not tool_outputs:
       break
-    elif run_status.status == 'requires_action':
-      # Handle the function call
-      for tool_call in run_status.required_action.submit_tool_outputs.tool_calls:
-        if tool_call.function.name == "create_lead":
-          # Process lead creation
-          arguments = json.loads(tool_call.function.arguments)
-          name = arguments.get('name','')
-          company_name = arguments.get('company_name','')
-          phone = arguments.get('phone','')
-          email = arguments.get('email','')
 
-          output = custom_functions.create_lead(name, company_name, phone, email)
-          client.beta.threads.runs.submit_tool_outputs(thread_id=thread_id,
-                                                    run_id=run.id,
-                                                    tool_outputs=[{
-                                                        "tool_call_id": tool_call.id,
-                                                        "output": json.dumps(output)
-                                                    }])
-      time.sleep(1)
+    response = client.responses.create(model=custom_functions.MODEL,
+                                       instructions=assistant_instructions,
+                                       input=tool_outputs,
+                                       conversation=thread_id,
+                                       tools=tools)
 
-  # Retrieve and return the latest message from the assistant
-  messages = client.beta.threads.messages.list(thread_id=thread_id)
-  response = messages.data[0].content[0].text.value
+  response_text = response.output_text
 
-  print(f"Assistant response: {response}")
-  return jsonify({"response": response})
+  print(f"Assistant response: {response_text}")
+  return jsonify({"response": response_text})
 
 
 if __name__ == '__main__':
